@@ -1,0 +1,120 @@
+# GENERATE TIME: Thu Oct  9 19:31:34 2025
+# CMD:
+# basicsr/train.py -opt options/train/ours/train/ours_esa_only.yml
+
+# Ablation Study: ESA (Enhanced Spatial Attention) Only
+# HBCT with ESA - only using the Enhanced Spatial Attention component
+name: SwinIRR4RSTB
+model_type: SRModel
+scale: 5
+num_gpu: 1
+manual_seed: 0
+
+
+datasets:
+  train:
+    name: CustomDataset
+    type: NumpyPairedDataset
+    dataroot_gt: /home/yeonga/data/solar_v3/train_hr.npy
+    dataroot_lq: /home/yeonga/data/solar_v3/train_lr.npy
+    filename_tmpl: '{}'
+    io_backend: {type: numpy}
+    gt_size: 200
+    use_hflip: false
+    use_rot: false
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 24
+    dataset_enlarge_ratio: 1
+    prefetch_mode: cuda
+    pin_memory: true
+
+  val:
+    name: CustomDataset
+    type: NumpyPairedDataset
+    dataroot_gt: /home/yeonga/data/solar_v3/val_hr.npy
+    dataroot_lq: /home/yeonga/data/solar_v3/val_lr.npy
+    io_backend: {type: numpy}
+
+# === 아키텍처 차이 (필수 키만) ===
+network_g:
+  type: SwinIRR4RSTB
+  upscale: 5
+  in_chans: 1
+  img_size: 40
+  window_size: 8           # ← SwinIR과 동일 (공정 비교)
+  img_range: 1.
+  depths: [6, 6, 6, 6]     # 너의 백본 구조(4 stage)는 유지
+  embed_dim: 180           # ← 용량 맞춤
+  num_heads: [6, 6, 6, 6]  # head_dim=30
+  mlp_ratio: 2
+  upsampler: pixelshuffle
+  resi_connection: 1conv
+
+  # RMSE 안정화용(과샤픈 방지) — 수치가 나빠지면 one-by-one로만 조정
+  esa_res_scale: 0       # ESA 톤다운
+  local_scale: 0.0         # 로컬 주입 OFF (ESA only 실험)
+  detail_scale: 0       # 디테일 잔차 약하게
+  out_clip: false          # 출력 [0,1] 클립
+
+  # Tail ESA 명시
+  use_tail_esa: false
+  tail_scale: 0
+  tail_gamma_init: 0
+  drop_path_rate: 0.10
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [20000, 35000, 45000, 55000]
+    gamma: 0.5
+
+  total_iter: 59800
+  warmup_iter: -1  # no warm up
+
+  # losses
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+
+  # grad_opt:
+  #   type: GradientConsistencyLoss
+  #   loss_weight: 0.05    # 고정
+  #   reduction: mean
+  #   norm_mode: l1
+  #   start_iter: 0
+
+
+  early_stopping:
+    patience: 8
+    min_delta: 0.0005
+    monitor: rmse
+
+val:
+  val_freq: 1196
+  save_img: false
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 5, test_y_channel: false}
+    ssim: {type: calculate_ssim, crop_border: 5, test_y_channel: false}
+    rmse:  {type: calculate_rmse, crop_border: 5, test_y_channel: false, better: 'lower'}
+    mae:   {type: calculate_mae,  crop_border: 5, test_y_channel: false, better: 'lower'}
+
+logger:
+  print_freq: 1196
+  save_checkpoint_freq: 1196
+  use_tb_logger: true
+  wandb: {project: ~, resume_id: ~}
+
+dist_params: {backend: nccl, port: 29500}

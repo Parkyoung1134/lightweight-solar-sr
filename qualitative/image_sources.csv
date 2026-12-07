@@ -1,0 +1,21 @@
+sample_id,model,source_image,panel
+21,GT,results/swinir/visualization/gt/SolarTest/21.png,qualitative/sample_21.png
+21,SwinIR_6RSTB,results/swinir/visualization/SolarTest/21.png,qualitative/sample_21.png
+21,R4RSTB_Detail,results/wo HBCT/SwinIRR4RSTB/visualization/SolarTest/21.png,qualitative/sample_21.png
+21,R3HBCT1_Detail_55016,results/swinir3_hbct1_2/visualization/SolarTest/21.png,qualitative/sample_21.png
+21,R3HBCT_Solar,results/SwinIRR3HBCT_Solar/visualization/SolarTest/21.png,qualitative/sample_21.png
+87,GT,results/swinir/visualization/gt/SolarTest/87.png,qualitative/sample_87.png
+87,SwinIR_6RSTB,results/swinir/visualization/SolarTest/87.png,qualitative/sample_87.png
+87,R4RSTB_Detail,results/wo HBCT/SwinIRR4RSTB/visualization/SolarTest/87.png,qualitative/sample_87.png
+87,R3HBCT1_Detail_55016,results/swinir3_hbct1_2/visualization/SolarTest/87.png,qualitative/sample_87.png
+87,R3HBCT_Solar,results/SwinIRR3HBCT_Solar/visualization/SolarTest/87.png,qualitative/sample_87.png
+2258,GT,results/swinir/visualization/gt/SolarTest/2258.png,qualitative/sample_2258.png
+2258,SwinIR_6RSTB,results/swinir/visualization/SolarTest/2258.png,qualitative/sample_2258.png
+2258,R4RSTB_Detail,results/wo HBCT/SwinIRR4RSTB/visualization/SolarTest/2258.png,qualitative/sample_2258.png
+2258,R3HBCT1_Detail_55016,results/swinir3_hbct1_2/visualization/SolarTest/2258.png,qualitative/sample_2258.png
+2258,R3HBCT_Solar,results/SwinIRR3HBCT_Solar/visualization/SolarTest/2258.png,qualitative/sample_2258.png
+4224,GT,results/swinir/visualization/gt/SolarTest/4224.png,qualitative/sample_4224.png
+4224,SwinIR_6RSTB,results/swinir/visualization/SolarTest/4224.png,qualitative/sample_4224.png
+4224,R4RSTB_Detail,results/wo HBCT/SwinIRR4RSTB/visualization/SolarTest/4224.png,qualitative/sample_4224.png
+4224,R3HBCT1_Detail_55016,results/swinir3_hbct1_2/visualization/SolarTest/4224.png,qualitative/sample_4224.png
+4224,R3HBCT_Solar,results/SwinIRR3HBCT_Solar/visualization/SolarTest/4224.png,qualitative/sample_4224.png

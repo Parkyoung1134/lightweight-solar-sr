@@ -1,0 +1,7 @@
+# The repository root ignores all PNG files; keep these four selected panels.
+!qualitative/*.png
+
+# Local export and generated Python files are redundant in the published repo.
+*.zip
+__pycache__/
+*.pyc

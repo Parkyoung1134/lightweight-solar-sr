@@ -1,0 +1,55 @@
+# Test configuration for SwinIR baseline
+name: our_real
+model_type: SRModel
+scale: 5
+num_gpu: 1
+manual_seed: 0
+
+# Dataset for testing
+datasets:
+  test:
+    name: SolarTest
+    type: NumpyPairedDataset
+    dataroot_lq: /home/yeonga/data/solar_v3/test_lr.npy
+    dataroot_gt: /home/yeonga/data/solar_v3/test_hr.npy
+    io_backend:
+      type: numpy
+
+
+
+network_g:
+  type: SwinIRR3HBCT1
+  upscale: 5
+  in_chans: 1
+  img_size: 40
+  window_size: 8           # Same as SwinIR (fair comparison)
+  img_range: 1.
+  depths: [6, 6, 6, 6]     # Keep your backbone structure (4 stage)
+  embed_dim: 180           # Capacity adjustment
+  num_heads: [6, 6, 6, 6]  # head_dim=30
+  mlp_ratio: 2
+  upsampler: pixelshuffle
+  resi_connection: 1conv
+
+  # RMSE stabilization (prevent oversharpening) - adjust one-by-one if values get worse
+  esa_res_scale: 0.7       # Tone down ESA
+  local_scale: 0.0         # Turn off local injection (ESA only experiment)
+  detail_scale: 0.1      # Weak detail residual
+  out_clip: false
+
+
+
+
+path:
+  pretrain_network_g: experiments/ours_real/models/net_g_latest.pth
+  strict_load_g: true
+  visualization: ~
+
+# Test settings
+val:
+  save_img: true
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 5, test_y_channel: false}
+    ssim: {type: calculate_ssim, crop_border: 5, test_y_channel: false}
+    rmse: {type: calculate_rmse, crop_border: 5, test_y_channel: false, better: 'lower'}
+    mae:  {type: calculate_mae,  crop_border: 5, test_y_channel: false, better: 'lower'}

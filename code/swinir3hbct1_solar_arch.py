@@ -1,0 +1,409 @@
+import torch
+import torch.nn as nn
+from typing import List, Tuple, Optional
+
+from basicsr.utils.registry import ARCH_REGISTRY
+from .swinir_arch import (
+    SwinTransformerBlock, PatchEmbed, PatchUnEmbed, # <-- Make sure PatchUnEmbed is here
+    Upsample, RSTB, trunc_normal_
+)
+
+
+# =========================================================
+# 0) 공용 유틸: Learnable Gate(시그모이드 게이트), 초경량 ECA
+# =========================================================
+class Gate(nn.Module):
+    """Learnable residual gate: y = sigmoid(logit) * x"""
+    def __init__(self, init: float = 0.5):
+        super().__init__()
+        init = float(min(max(init, 1e-6), 1 - 1e-6))
+        self.logit = nn.Parameter(torch.logit(torch.tensor(init, dtype=torch.float32)))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.sigmoid(self.logit) * x
+
+
+class ECA(nn.Module):
+    """
+    Extremely lightweight Channel Attention (1D conv on pooled channel vector)
+    게이트를 내부에 포함해서 아주 약하게 주입하도록 구성
+    """
+    def __init__(self, c: int, k: int = 3, init_scale: float = 0.2):
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        self.conv = nn.Conv1d(1, 1, kernel_size=k, padding=(k - 1) // 2, bias=False)
+        self.sigmoid = nn.Sigmoid()
+        self.gate = Gate(init=init_scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        b, c, _, _ = x.shape
+        y = self.pool(x)
+        y = self.conv(y.squeeze(-1).transpose(1, 2))
+        y = self.sigmoid(y).transpose(1, 2).unsqueeze(-1)
+        return x + self.gate(x * y)
+
+
+# =========================================================
+# 1) ESA with Skip Connections and Learnable Gate (ECA 제거)
+# =========================================================
+class EnhancedSpatialAttention_WithSkip_NoECA(nn.Module):
+    """
+    ESA with Skip Connections + Learnable Gate
+    - ESA 역할에 집중하기 위해 ECA 제거
+    """
+    def __init__(self, n_feats: int, conv=nn.Conv2d, res_scale: float = 0.5):
+        super().__init__()
+        f = n_feats // 4
+        self.conv1 = conv(n_feats, f, kernel_size=1)
+        self.conv_f = conv(f, f, kernel_size=1)
+        self.conv_max = conv(f, f, kernel_size=3, padding=1)
+        self.conv2 = conv(f, f, kernel_size=3, stride=2, padding=0)
+        self.conv3 = conv(f, f, kernel_size=3, padding=1)
+        self.conv3_ = conv(f, f, kernel_size=3, padding=1)
+        self.conv4 = conv(f, n_feats, kernel_size=1)
+
+        self.sigmoid = nn.Sigmoid()
+        self.act = nn.SiLU(inplace=True)
+        self.skip_conv = conv(n_feats, n_feats, kernel_size=1)
+        self.gate = Gate(init=res_scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = x
+        c1_ = self.conv1(x)
+        c1 = self.conv2(c1_)
+        v_max = torch.nn.functional.max_pool2d(c1, kernel_size=7, stride=3)
+        v_range = self.act(self.conv_max(v_max))
+        c3 = self.act(self.conv3(v_range))
+        c3 = self.conv3_(c3)
+        c3 = torch.nn.functional.interpolate(
+            c3, size=(x.size(2), x.size(3)), mode='bilinear', align_corners=False
+        )
+        cf = self.conv_f(c1_)
+        c4 = self.conv4(c3 + cf)
+        m = self.sigmoid(c4)
+        esa_out = x * m
+        skip_out = self.skip_conv(identity)
+        fused = esa_out + skip_out
+        return identity + self.gate(fused)
+
+
+# =========================================================
+# 2) Swin×3 (+ Local high-freq injection w/ mixed dilation & gate)
+# =========================================================
+class STB_3STL_Solar(nn.Module):
+    """
+    - Original SwinTransformerBlock × 3
+    - Local injection: depthwise 3×3 (dilation 1 & 2 병렬 혼합) + learnable gate
+      * 초기 게이트 강도는 local_scale을 사용
+    - Local injection을 더 강력하게 구성
+    """
+    def __init__(self,
+                 dim: int,
+                 input_resolution: Tuple[int, int],
+                 num_heads: int,
+                 window_size: int = 8,
+                 mlp_ratio: float = 4.,
+                 qkv_bias: bool = True,
+                 qk_scale=None,
+                 drop: float = 0.,
+                 attn_drop: float = 0.,
+                 drop_path=0.,
+                 act_layer=nn.GELU,
+                 norm_layer=nn.LayerNorm,
+                 local_scale: float = 0.0):
+        super().__init__()
+        dp = drop_path if isinstance(drop_path, list) else [drop_path] * 3
+        self.layers = nn.ModuleList([
+            SwinTransformerBlock(
+                dim=dim, input_resolution=input_resolution, num_heads=num_heads,
+                window_size=window_size,
+                shift_size=0 if i % 2 == 0 else window_size // 2,
+                mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
+                drop=drop, attn_drop=attn_drop, drop_path=dp[i],
+                act_layer=act_layer, norm_layer=norm_layer
+            ) for i in range(3)
+        ])
+
+        # mixed-dilation depthwise convs (병렬)
+        self.local_dw1 = nn.Conv2d(dim, dim, 3, 1, 1, groups=dim, dilation=1)
+        self.local_dw2 = nn.Conv2d(dim, dim, 3, 1, 2, groups=dim, dilation=2)
+
+        # learnable gate for local injection (고정값 대신 learnable)
+        self.local_gate = Gate(init=local_scale) if local_scale > 0 else None
+
+        self.input_resolution = input_resolution
+        self.dim = dim
+
+    @staticmethod
+    def _seq2img(x: torch.Tensor, x_size: Tuple[int, int]) -> torch.Tensor:
+        B, L, C = x.shape
+        H, W = x_size
+        assert L == H * W, f"L({L}) != H*W({H}*{W})"
+        return x.view(B, H, W, C).permute(0, 3, 1, 2).contiguous()
+
+    @staticmethod
+    def _img2seq(x: torch.Tensor) -> torch.Tensor:
+        B, C, H, W = x.shape
+        return x.permute(0, 2, 3, 1).contiguous().view(B, H * W, C)
+
+    def forward(self, x: torch.Tensor, x_size: Tuple[int, int]) -> torch.Tensor:
+        for layer in self.layers:
+            x = layer(x, x_size)
+            if self.local_gate is not None:
+                xs = self._seq2img(x, x_size)
+                # 혼합 팽창 컨볼루션 결과에 게이트를 적용
+                inj = 0.5 * (self.local_dw1(xs) + self.local_dw2(xs))
+                xs = xs + self.local_gate(inj)
+                x = self._img2seq(xs)
+        return x
+
+
+# =========================================================
+# 3) HBCT block for Solar: (RSTB + STB_Solar)
+# =========================================================
+class HBCT_Solar(nn.Module):
+    """
+    SwinIR의 RSTB와 유사한 구조를 가지되, 최종 스테이지에 적용하여
+    토큰-이미지 왕복을 최소화하면서 로컬/전역 정보를 효율적으로 통합.
+    """
+    def __init__(self,
+                 dim: int,
+                 input_resolution: Tuple[int, int],
+                 num_heads: int,
+                 window_size: int = 8,
+                 mlp_ratio: float = 4.,
+                 qkv_bias: bool = True,
+                 qk_scale=None,
+                 drop: float = 0.,
+                 attn_drop: float = 0.,
+                 drop_path=0.,
+                 act_layer=nn.GELU,
+                 norm_layer=nn.LayerNorm,
+                 img_size: int = 224,
+                 patch_size: int = 1,
+                 esa_res_scale: float = 0.5,
+                 local_scale: float = 0.0):
+        super().__init__()
+        self.dim = dim
+        self.input_resolution = input_resolution
+
+        # RSTB와 STB_Solar를 조합한 블록
+        self.swin_layers = STB_3STL_Solar(
+            dim=dim, input_resolution=input_resolution, num_heads=num_heads,
+            window_size=window_size, mlp_ratio=mlp_ratio, qkv_bias=qkv_bias,
+            qk_scale=qk_scale, drop=drop, attn_drop=attn_drop, drop_path=drop_path,
+            act_layer=act_layer, norm_layer=norm_layer, local_scale=local_scale
+        )
+
+        self.conv_after_swin = nn.Conv2d(dim, dim, 3, 1, 1)
+
+        # Skip Connection을 위한 ESA
+        self.esa_for_skip = EnhancedSpatialAttention_WithSkip_NoECA(dim, res_scale=esa_res_scale)
+
+        self.patch_embed = PatchEmbed(img_size=img_size, patch_size=patch_size,
+                                      in_chans=0, embed_dim=dim, norm_layer=None)
+        self.patch_unembed = PatchUnEmbed(img_size=img_size, patch_size=patch_size,
+                                          in_chans=0, embed_dim=dim, norm_layer=None)
+
+    def forward(self, x: torch.Tensor, x_size: Tuple[int, int]) -> torch.Tensor:
+        identity_tok = x
+
+        # 1. 토큰 -> 이미지: ESA로 로컬 스킵 연결
+        xs_esa = self.patch_unembed(x, x_size)
+        xs_esa = self.esa_for_skip(xs_esa)
+        x_from_esa = self.patch_embed(xs_esa)
+
+        # 2. RSTB(Swin blocks) 처리
+        x = self.swin_layers(x_from_esa, x_size)
+
+        # 3. 토큰 -> 이미지: Conv로 정리
+        xs_out = self.patch_unembed(x, x_size)
+        xs_out = self.conv_after_swin(xs_out)
+
+        # 4. 최종 잔차 연결
+        x_final = self.patch_embed(xs_out) + identity_tok
+        return x_final
+
+
+# =========================================================
+# 4) 최상위 네트워크 (이 버전: RSTB×3 + HBCT-Solar×1)
+# =========================================================
+@ARCH_REGISTRY.register()
+class SwinIRR3HBCT_Solar(nn.Module):
+    def __init__(self,
+                 img_size: int = 40,
+                 patch_size: int = 1,
+                 in_chans: int = 1,
+                 embed_dim: int = 180,
+                 depths: List[int] = [6, 6, 6, 6],
+                 num_heads: List[int] = [6, 6, 6, 6],
+                 window_size: int = 8,
+                 mlp_ratio: float = 2.,
+                 qkv_bias: bool = True,
+                 qk_scale=None,
+                 drop_rate: float = 0.,
+                 attn_drop_rate: float = 0.,
+                 drop_path_rate: float = 0.0,
+                 norm_layer=nn.LayerNorm,
+                 ape: bool = False,
+                 patch_norm: bool = True,
+                 use_checkpoint: bool = False,
+                 upscale: int = 5,
+                 img_range: float = 1.0,
+                 upsampler: str = 'pixelshuffle',
+                 resi_connection: str = '1conv',
+                 local_scale: float = 0.2,   # 권장값
+                 esa_res_scale: float = 0.9, # 권장값
+                 detail_scale: float = 0.3,  # 권장값
+                 out_clip: bool = False,
+                 **kwargs):
+        super().__init__()
+
+        num_in_ch = in_chans
+        num_out_ch = in_chans
+        num_feat = 64
+
+        self.img_range = img_range
+        self.mean = torch.zeros(1, num_in_ch, 1, 1)
+        self.upscale = upscale
+        self.upsampler = upsampler
+        self.window_size = window_size
+        self.out_clip = bool(out_clip)
+
+        self.conv_first = nn.Conv2d(num_in_ch, embed_dim, 3, 1, 1)
+
+        self.patch_embed = PatchEmbed(
+            img_size=img_size, patch_size=patch_size,
+            in_chans=embed_dim, embed_dim=embed_dim,
+            norm_layer=norm_layer if patch_norm else None)
+        patches_resolution = self.patch_embed.patches_resolution
+        self.patch_unembed = PatchUnEmbed(
+            img_size=img_size, patch_size=patch_size,
+            in_chans=embed_dim, embed_dim=embed_dim,
+            norm_layer=norm_layer if patch_norm else None)
+
+        self.ape = ape
+        if self.ape:
+            num_patches = self.patch_embed.num_patches
+            self.absolute_pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim))
+            trunc_normal_(self.absolute_pos_embed, std=.02)
+        self.pos_drop = nn.Dropout(p=drop_rate)
+        dpr = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
+
+        self.layers = nn.ModuleList()
+        for i in range(len(depths)):
+            if i < 3: # RSTB (SwinIR 기본 블록)
+                layer = RSTB(
+                    dim=embed_dim,
+                    input_resolution=(patches_resolution[0], patches_resolution[1]),
+                    depth=depths[i],
+                    num_heads=num_heads[i],
+                    window_size=window_size,
+                    mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
+                    drop=drop_rate, attn_drop=attn_drop_rate,
+                    drop_path=dpr[sum(depths[:i]):sum(depths[:i + 1])],
+                    norm_layer=norm_layer, downsample=None,
+                    use_checkpoint=use_checkpoint,
+                    img_size=img_size, patch_size=patch_size,
+                    resi_connection=resi_connection
+                )
+            else:  # i == 3: HBCT-Solar (개선된 하이브리드 블록)
+                layer = HBCT_Solar(
+                    dim=embed_dim,
+                    input_resolution=(patches_resolution[0], patches_resolution[1]),
+                    num_heads=num_heads[i],
+                    window_size=window_size,
+                    mlp_ratio=mlp_ratio, qkv_bias=qkv_bias, qk_scale=qk_scale,
+                    drop=drop_rate, attn_drop=attn_drop_rate,
+                    drop_path=dpr[sum(depths[:i]):sum(depths[:i + 1])],
+                    act_layer=nn.GELU, norm_layer=norm_layer,
+                    img_size=img_size, patch_size=patch_size,
+                    esa_res_scale=esa_res_scale,
+                    local_scale=local_scale
+                )
+            self.layers.append(layer)
+
+        self.norm = norm_layer(embed_dim)
+        if resi_connection == '1conv':
+            self.conv_after_body = nn.Conv2d(embed_dim, embed_dim, 3, 1, 1)
+        else:
+            self.conv_after_body = nn.Sequential(
+                nn.Conv2d(embed_dim, embed_dim // 4, 3, 1, 1),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(embed_dim // 4, embed_dim // 4, 1, 1, 0),
+                nn.LeakyReLU(0.2, inplace=True),
+                nn.Conv2d(embed_dim // 4, embed_dim, 3, 1, 1),
+            )
+
+        # Detail Enhancement 브랜치 강화
+        self.detail_enhancement = nn.Sequential(
+            nn.Conv2d(embed_dim, embed_dim, 3, 1, 1), # 채널을 줄이지 않고 바로 처리
+            nn.SiLU(inplace=True),
+            nn.Conv2d(embed_dim, embed_dim, 1, 1, 0), # 1x1 conv로 채널 조정
+            nn.SiLU(inplace=True),
+            nn.Conv2d(embed_dim, embed_dim, 3, 1, 1) # 최종 컨볼루션
+        )
+        self.detail_gate: Optional[Gate] = Gate(init=detail_scale) if detail_scale > 0 else None
+
+        # Upsampler (동일)
+        if upsampler == 'pixelshuffle':
+            self.conv_before_upsample = nn.Sequential(
+                nn.Conv2d(embed_dim, num_feat, 3, 1, 1),
+                nn.LeakyReLU(inplace=True)
+            )
+            self.upsample = Upsample(upscale, num_feat)
+            self.conv_last = nn.Conv2d(num_feat, num_out_ch, 3, 1, 1)
+
+        self.apply(self._init_weights)
+
+    def _init_weights(self, m: nn.Module):
+        if isinstance(m, nn.Linear):
+            trunc_normal_(m.weight, std=.02)
+            if m.bias is not None:
+                nn.init.constant_(m.bias, 0)
+        elif isinstance(m, nn.LayerNorm):
+            nn.init.constant_(m.bias, 0)
+            nn.init.constant_(m.weight, 1.0)
+
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        x_size = (x.shape[2], x.shape[3])
+        x = self.patch_embed(x)
+        if self.ape:
+            x = x + self.absolute_pos_embed
+        x = self.pos_drop(x)
+        for layer in self.layers:
+            x = layer(x, x_size)
+        x = self.norm(x)
+        x = self.patch_unembed(x, x_size)
+        return x
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        H, W = x.shape[2:]
+        x = self.check_image_size(x)
+
+        self.mean = self.mean.type_as(x)
+        x = (x - self.mean) * self.img_range
+
+        x = self.conv_first(x)
+        body = self.forward_features(x)
+        body = self.conv_after_body(body) + x
+
+        if self.detail_gate is not None:
+            body = body + self.detail_gate(self.detail_enhancement(body))
+
+        x = self.conv_before_upsample(body)
+        x = self.conv_last(self.upsample(x))
+
+        x = x / self.img_range + self.mean
+        if self.out_clip:
+            x = x.clamp(0.0, 1.0)
+        return x[:, :, :H * self.upscale, :W * self.upscale]
+
+    def check_image_size(self, x: torch.Tensor) -> torch.Tensor:
+        _, _, h, w = x.size()
+        mod_pad_h = (self.window_size - h % self.window_size) % self.window_size
+        mod_pad_w = (self.window_size - w % self.window_size) % self.window_size
+        return torch.nn.functional.pad(x, (0, mod_pad_w, 0, mod_pad_h), 'reflect')
+
+
+ARCH_REGISTRY._do_register('swinirr3hbct_solar', SwinIRR3HBCT_Solar)

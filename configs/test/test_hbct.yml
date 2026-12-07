@@ -1,0 +1,52 @@
+# Test configuration for SwinIR baseline
+name: ours_test_4
+model_type: SRModel
+scale: 5
+num_gpu: 1
+manual_seed: 0
+
+# Dataset for testing
+datasets:
+  test:
+    name: SolarTest
+    type: NumpyPairedDataset
+    dataroot_lq: /home/yeonga/data/solar_v3/test_lr.npy
+    dataroot_gt: /home/yeonga/data/solar_v3/test_hr.npy
+    io_backend:
+      type: numpy
+
+# network structures
+network_g:
+  type: SwinIRHBCTSkipChannelDetail
+  upscale: 5
+  in_chans: 1
+  img_size: 40
+  window_size: 8           # ← SwinIR과 동일 (공정 비교)
+  img_range: 1.
+  depths: [6, 6, 6, 6]     # 너의 백본 구조(4 stage)는 유지
+  embed_dim: 180           # ← 용량 맞춤
+  num_heads: [6, 6, 6, 6]  # head_dim=30
+  mlp_ratio: 2
+  upsampler: pixelshuffle
+  resi_connection: 1conv
+
+  # RMSE 안정화용(과샤픈 방지) — 수치가 나빠지면 one-by-one로만 조정
+  esa_res_scale: 0.7       # ESA 톤다운
+  local_scale: 0.03        # 로컬 주입 OFF (필요시 0.05로만 키워봄)
+  detail_scale: 0.25       # 디테일 잔차 약하게
+  out_clip: false
+
+# Path settings
+path:
+  pretrain_network_g: experiments/ours_test_4/models/net_g_latest.pth
+  strict_load_g: true
+  visualization: ~
+
+# Test settings
+val:
+  save_img: true
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 5, test_y_channel: false}
+    ssim: {type: calculate_ssim, crop_border: 5, test_y_channel: false}
+    rmse: {type: calculate_rmse, crop_border: 5, test_y_channel: false, better: 'lower'}
+    mae:  {type: calculate_mae,  crop_border: 5, test_y_channel: false, better: 'lower'}

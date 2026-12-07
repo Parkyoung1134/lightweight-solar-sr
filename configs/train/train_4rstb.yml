@@ -1,0 +1,104 @@
+# general settings
+name: ours_4stb
+model_type: SRModel               # ← SwinIR 전용 대신 범용 SRModel로 통일
+scale: 5
+num_gpu: 1
+manual_seed: 0
+
+datasets:
+  train:
+    name: CustomDataset
+    type: NumpyPairedDataset
+    dataroot_gt: /home/yeonga/data/solar_v3/train_hr.npy
+    dataroot_lq: /home/yeonga/data/solar_v3/train_lr.npy
+    filename_tmpl: '{}'
+    io_backend: {type: numpy}
+    gt_size: 200
+    use_hflip: false
+    use_rot: false
+    num_worker_per_gpu: 4
+    batch_size_per_gpu: 24
+    dataset_enlarge_ratio: 1
+    prefetch_mode: ~
+
+  val:
+    name: CustomDataset
+    type: NumpyPairedDataset
+    dataroot_gt: /home/yeonga/data/solar_v3/val_hr.npy
+    dataroot_lq: /home/yeonga/data/solar_v3/val_lr.npy
+    io_backend: {type: numpy}
+
+# === 아키텍처 차이 (필수 키만) ===
+network_g:
+    type: SwinIRWithHBCT4RSTB
+    upscale: 5
+    in_chans: 1
+    img_size: 40
+    window_size: 8
+    embed_dim: 180
+    depths: [6, 6, 6, 6]
+    num_heads: [6, 6, 6, 6]
+    mlp_ratio: 2
+    upsampler: 'pixelshuffle'
+    resi_connection: '1conv'
+    hbct_stages: [2, 3]  # Stage 3,4를 HBCT로 교체
+    img_range: 1.0
+
+
+
+path:
+  pretrain_network_g: ~
+  strict_load_g: true
+  resume_state: ~
+
+train:
+  ema_decay: 0.999
+  optim_g:
+    type: Adam
+    lr: !!float 1e-4
+    weight_decay: 0
+    betas: [0.9, 0.99]
+
+  scheduler:
+    type: MultiStepLR
+    milestones: [20000, 35000, 45000, 55000]
+    gamma: 0.5
+
+  total_iter: 59800
+  warmup_iter: -1  # no warm up
+
+  # losses
+  pixel_opt:
+    type: L1Loss
+    loss_weight: 1.0
+    reduction: mean
+
+  # grad_opt:
+  #   type: GradientConsistencyLoss
+  #   loss_weight: 0.05    # 고정
+  #   reduction: mean
+  #   norm_mode: l1
+  #   start_iter: 0
+
+
+  early_stopping:
+    patience: 8
+    min_delta: 0.0005
+    monitor: rmse
+
+val:
+  val_freq: 1196
+  save_img: true
+  metrics:
+    psnr: {type: calculate_psnr, crop_border: 5, test_y_channel: false}
+    ssim: {type: calculate_ssim, crop_border: 5, test_y_channel: false}
+    rmse:  {type: calculate_rmse, crop_border: 5, test_y_channel: false, better: 'lower'}
+    mae:   {type: calculate_mae,  crop_border: 5, test_y_channel: false, better: 'lower'}
+
+logger:
+  print_freq: 1196
+  save_checkpoint_freq: 1196
+  use_tb_logger: true
+  wandb: {project: ~, resume_id: ~}
+
+dist_params: {backend: nccl, port: 29500}
