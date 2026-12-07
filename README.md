@@ -1,4 +1,4 @@
-# RSTB·HBCT·Detail Branch 태양 영상 초해상도 실험
+# Lightweight-Solar 초해상화
 
 이 폴더는 BasicSR에서 수행한 태양 영상 ×5 초해상도 실험의 **코드 스냅샷, 설정, 정량 평가, 정성 비교**를 함께 보관합니다. 원본 데이터와 체크포인트는 용량 때문에 포함하지 않았으며, CSV는 로컬 테스트 로그에서 직접 추출했습니다. 원본 로그의 위치와 SHA-256은 [`quantitative/source_manifest.csv`](quantitative/source_manifest.csv), 복사한 코드·설정 파일의 출처와 SHA-256은 [`snapshot_manifest.csv`](snapshot_manifest.csv)에 기록했습니다.
 
